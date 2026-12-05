@@ -12,8 +12,10 @@ const structureKeys = {
 export const STRUCTURE_ACTIONS = Object.keys(structureKeys)
 const keys = {
   inspect: ['sessionId'],
-  savePolicy: ['sessionId', 'scope', 'presetId', 'expectedRevision', 'policy'],
-  resetPolicy: ['sessionId', 'scope', 'presetId', 'expectedRevision'],
+  inspectRoutes: ['sessionId'],
+  observe: ['sessionId'],
+  savePolicy: ['sessionId', 'scope', 'presetId', 'expectedPresetId', 'expectedRevision', 'policy'],
+  resetPolicy: ['sessionId', 'scope', 'presetId', 'expectedPresetId', 'expectedRevision'],
   ...Object.fromEntries(STRUCTURE_ACTIONS.map(action => [action, ['sessionId', ...structureKeys[action]]])),
 }
 const id = value => typeof value === 'string' && value.length > 0 && value.length <= 256
@@ -60,19 +62,24 @@ export function createLoopRoutes(service) {
         || Object.keys(input).some(key => key !== 'action' && !keys[input.action].includes(key))) return failure(400, 'bad-request', 'Invalid Loop Studio operation.')
       if (input.action === 'savePolicy' || input.action === 'resetPolicy') {
         if (!['session', 'preset'].includes(input.scope) || !revision(input.expectedRevision)) return failure(400, 'bad-request', 'A policy scope and expectedRevision are required.')
+        if (Object.hasOwn(input, 'expectedPresetId') && input.expectedPresetId !== null && !id(input.expectedPresetId)) return failure(400, 'bad-request', 'Invalid expectedPresetId.')
       }
       if (Object.hasOwn(structureKeys, input.action) && !validStructureInput(input)) return failure(400, 'bad-request', 'Invalid preset structure operation.')
       try {
         request.signal.throwIfAborted()
         const { action, ...args } = input
-        const result = action === 'inspect' ? await service.inspect(input.sessionId, request.signal) : await service[action](args, request.signal)
+        const result = ['inspect', 'inspectRoutes', 'observe'].includes(action)
+          ? await service[action](input.sessionId, request.signal) : await service[action](args, request.signal)
         return Response.json(result, { headers: { 'cache-control': 'no-store' } })
       } catch (error) { return errorResponse(error) }
     },
     async events(request) {
       if (stopped) return failure(503, 'unavailable', 'Loop Studio has been unloaded.')
-      const sessionId = new URL(request.url).searchParams.get('sessionId')
+      const query = new URL(request.url).searchParams
+      const sessionId = query.get('sessionId')
+      const view = query.get('view')
       if (!sessionId || sessionId.length > 256) return failure(400, 'bad-request', 'A sessionId is required.')
+      if (view !== null && view !== 'routes') return failure(400, 'bad-request', 'Unknown Loop Studio event view.')
       try {
         await service.authorize(sessionId, request.signal)
         if (request.signal.aborted || stopped) return new Response(null, { status: 204 })
@@ -82,9 +89,9 @@ export function createLoopRoutes(service) {
             const encoder = new TextEncoder()
             let closed = false
             let unsubscribe = () => {}
-            const write = type => {
+            const write = (type, reason) => {
               if (closed) return
-              const bytes = encoder.encode(`event: ${type}\ndata: ${JSON.stringify({ type, sessionId })}\n\n`)
+              const bytes = encoder.encode(`event: ${type}\ndata: ${JSON.stringify({ type, sessionId, ...(reason ? { reason } : {}) })}\n\n`)
               // Close a stalled connection instead of growing its queue. The
               // normal EventSource reconnect obtains a fresh inspect snapshot.
               if (controller.desiredSize < bytes.byteLength) { cleanup(); return }
@@ -109,7 +116,10 @@ export function createLoopRoutes(service) {
             }
             streams.add(cleanup)
             request.signal.addEventListener('abort', aborted, { once: true })
-            unsubscribe = service.subscribe(sessionId, () => write('changed'))
+            unsubscribe = service.subscribe(sessionId, event => {
+              const reason = event?.reason === 'trace' ? 'trace' : 'configuration'
+              if (view !== 'routes' || reason === 'configuration') write('changed', reason)
+            })
             if (request.signal.aborted || stopped) cleanup()
             else write('connected')
           },

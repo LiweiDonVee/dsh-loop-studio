@@ -18,6 +18,7 @@ export function createLoopApi(send = (...args) => globalThis.fetch(...args)) {
   }
   return {
     inspect: (sessionId, signal) => request('inspect', sessionId, {}, signal),
+    observe: (sessionId, signal) => request('observe', sessionId, {}, signal),
     savePolicy: (sessionId, input, signal) => request('savePolicy', sessionId, input, signal),
     resetPolicy: (sessionId, input, signal) => request('resetPolicy', sessionId, input, signal),
     listStructures: (sessionId, signal) => request('listStructures', sessionId, {}, signal),

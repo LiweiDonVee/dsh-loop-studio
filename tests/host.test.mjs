@@ -77,7 +77,7 @@ async function fixture(t, options = {}) {
     const value = await host.savePolicy({ sessionId: 'one', scope: 'session', expectedRevision: revision, policy: { enabled, routes }, ...extra })
     revision = value.revision
   }
-  return { ctx, agents, host, home, journal, save }
+  return { ctx, agents, host, home, journal, save, store }
 }
 async function prepare(agent, turn, step, { claimed = true } = {}) {
   if (step === 1) agent.session.append('turn/start', { turn })
@@ -168,6 +168,11 @@ test('unknown Model drivers remain observe-only', async t => {
   const { ctx, agents, host } = await fixture(t)
   const agent = agents.get('one'); ctx.emit('agent/disposed', { agent }); agent.model = undefined; ctx.emit('agent/created', { agent })
   assert.equal((await host.inspect('one')).routingCapability, 'unknown-driver')
+  host.registerParticipant({ id: 'writer', nodes: [{ id: 'render', label: 'Writer', kind: 'model', control: 'route' }] })
+  const routes = await host.inspectRoutes('one')
+  assert.equal(routes.routingCapability, 'unknown-driver')
+  assert.equal(routes.stages.find(node => node.id === 'host.first').control, 'observe')
+  assert.equal(routes.stages.find(node => node.id === 'writer.render').control, 'route')
   await assert.rejects(host.savePolicy({ sessionId: 'one', scope: 'session', expectedRevision: 0, policy: { enabled: true, routes: { 'host.first': first } } }), { code: 'unsupported-node' })
 })
 test('participant routes are namespaced and raw bodies never enter trace metadata', async t => {
@@ -214,5 +219,141 @@ test('a bound publication changes live graph and trace IDs without taking over i
   assert.equal(detail.trace.find(item => item.type === 'turn/start').nodeId, detail.graph.entryNodeId)
   assert.equal(detail.trace.find(item => item.type === 'turn/start').graphId, detail.graph.id)
   assert.doesNotMatch(JSON.stringify(detail), /PRIVATE_PLAN_INSTRUCTION/u)
+  const routes = await host.inspectRoutes('one')
+  assert.deepEqual(routes.stages, detail.graph.nodes.filter(node => node.kind === 'model'))
+  assert.equal(routes.stages.find(node => node.id === 'host.execution.model').control, 'observe')
+  assert.equal(routes.stages.find(node => node.id === 'writer.render').control, 'route')
+  await save({ 'writer.render': route })
   dispose()
+})
+
+test('the route DTO preserves model stages and excludes composition, graph and trace payloads', async t => {
+  const { ctx, agents, host } = await fixture(t)
+  ctx.get('agentPresets').compositionInventory = async () => [{ id: 'standard', name: 'Standard', isDefault: true,
+    rows: [{ entryId: 'fixture', moduleName: 'fixture', config: { prompt: 'PRIVATE_COMPOSITION' } }] }]
+  ctx.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'high', name: 'High', description: 'Think' }], defaultEffort: 'high' } })
+  agents.get('one').session.append('turn/start', { turn: 1 })
+  const full = await host.inspect('one'), routes = await host.inspectRoutes('one')
+  assert.deepEqual(Object.keys(routes).sort(), ['schemaVersion', 'revision', 'selectedPresetId', 'presetName', 'stages', 'policies', 'effectivePolicy', 'models', 'routingCapability'].sort())
+  assert.equal(routes.schemaVersion, 1)
+  assert.equal(routes.presetName, 'Standard')
+  assert.deepEqual(routes.stages, full.graph.nodes.filter(node => node.kind === 'model'))
+  for (const key of ['revision', 'selectedPresetId', 'policies', 'effectivePolicy', 'models', 'routingCapability']) assert.deepEqual(routes[key], full[key])
+  assert.doesNotMatch(JSON.stringify(routes), /PRIVATE_COMPOSITION|turn\/start/u)
+})
+
+test('repeated observation authorizes a minimal history window without reading settings or catalogs', async t => {
+  const { ctx, agents, host, store } = await fixture(t)
+  const budgets = [], stream = ctx.typertGateway.stream
+  ctx.typertGateway.stream = request => { budgets.push(request.args.request.maxMessages); return stream(request) }
+  agents.get('one').session.append('turn/start', { turn: 1 })
+  const full = await host.inspect('one')
+  ctx.get('agentPresets').compositionInventory = () => { assert.fail('observe must not read compositions') }
+  ctx.llm.listProviders = () => { assert.fail('observe must not read models') }
+  store.read = () => { assert.fail('observe must not read settings') }
+  for (let i = 0; i < 3; i++) assert.deepEqual(await host.observe('one'), { trace: full.trace, running: false })
+  agents.get('one').status = 'running'
+  assert.equal((await host.observe('one')).running, true)
+  assert.deepEqual(budgets, [100, 1, 1, 1, 1])
+  ctx.typertGateway.stream = async () => { throw Object.assign(new Error('denied'), { code: 'gateway/forbidden' }) }
+  await assert.rejects(host.observe('one'), { code: 'gateway/forbidden' })
+  await assert.rejects(host.inspectRoutes('one'), { code: 'gateway/forbidden' })
+})
+
+test('route inspection never imports historical trace while a full inspection seeds it', async t => {
+  const { ctx, agents, host } = await fixture(t)
+  const agent = agents.get('one')
+  ctx.emit('agent/disposed', { agent })
+  agent.records.push({ type: 'turn/start', data: { turn: 1 }, seq: 0, time: Date.now() })
+  await host.inspectRoutes('one')
+  assert.deepEqual((await host.observe('one')).trace, [])
+  const full = await host.inspect('one')
+  assert.equal(full.trace.length, 1)
+  assert.deepEqual((await host.observe('one')).trace, full.trace)
+})
+
+test('model catalogs are single-flight, reused across views, and invalidated by the native adapter event', async t => {
+  const { ctx, host } = await fixture(t)
+  let providers = 0, models = 0, metadata = 0, release
+  const gate = new Promise(resolve => { release = resolve })
+  ctx.llm.listProviders = () => { providers++; return [{ id: 'fixture' }] }
+  ctx.llm.listModels = async () => { models++; await gate; return [{ id: 'first', name: 'First' }] }
+  ctx.llm.resolveModelInfo = async () => { metadata++; return {} }
+  const firstRead = host.inspectRoutes('one'), secondRead = host.inspectRoutes('two')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(models, 1)
+  release()
+  await Promise.all([firstRead, secondRead])
+  await host.inspect('one')
+  assert.deepEqual([providers, models, metadata], [1, 1, 1])
+  const events = []
+  host.subscribe('one', event => events.push(event))
+  ctx.emit('llm/adapters-updated')
+  await host.inspectRoutes('one')
+  assert.deepEqual([providers, models, metadata], [2, 2, 2])
+  assert.deepEqual(events.map(event => event.reason), ['configuration'])
+})
+
+test('route inspection uses a live preset selection made while inventory is loading', async t => {
+  const { ctx, agents, host } = await fixture(t)
+  let release
+  ctx.get('agentPresets').compositionInventory = () => new Promise(resolve => { release = resolve })
+  const pending = host.inspectRoutes('one')
+  await new Promise(resolve => setImmediate(resolve))
+  agents.get('one').session.append('agent-preset/selected', { agentPreset: 'new-preset' })
+  release([{ id: 'standard' }, { id: 'new-preset', name: 'New preset' }])
+  const detail = await pending
+  assert.equal(detail.selectedPresetId, 'new-preset')
+  assert.equal(detail.presetName, 'New preset')
+})
+
+test('expectedPresetId rejects stale save and reset drafts without changing revision or policies', async t => {
+  const { host, agents, store } = await fixture(t)
+  agents.get('one').session.append('agent-preset/selected', { agentPreset: 'other' })
+  const input = { sessionId: 'one', scope: 'session', expectedRevision: 0, expectedPresetId: 'standard' }
+  await assert.rejects(host.savePolicy({ ...input, policy: { enabled: true, routes: {} } }), { code: 'revision-conflict', status: 409 })
+  await assert.rejects(host.resetPolicy(input), { code: 'revision-conflict', status: 409 })
+  assert.deepEqual(store.read({ sessionId: 'one' }), { revision: 0, policies: { session: null, preset: null } })
+  assert.deepEqual(await host.savePolicy({ ...input, expectedPresetId: 'other', policy: { enabled: false, routes: {} } }), { revision: 1 })
+})
+
+test('a guarded preset policy rejects a selection change during scope validation', async t => {
+  const { ctx, host, agents, store } = await fixture(t)
+  let release
+  ctx.get('agentPresets').compositionInventory = () => new Promise(resolve => { release = resolve })
+  const pending = host.savePolicy({ sessionId: 'one', scope: 'preset', presetId: 'standard', expectedRevision: 0,
+    expectedPresetId: 'standard', policy: { enabled: false, routes: {} } })
+  await new Promise(resolve => setImmediate(resolve))
+  agents.get('one').session.append('agent-preset/selected', { agentPreset: 'other' })
+  release([{ id: 'standard' }, { id: 'other' }])
+  await assert.rejects(pending, { code: 'revision-conflict', status: 409 })
+  assert.equal(store.read().revision, 0)
+})
+
+test('null preset guards match unassigned sessions and reject a later native selection', async t => {
+  const { ctx, host, agents } = await fixture(t)
+  const agent = agents.get('one')
+  ctx.emit('agent/disposed', { agent })
+  delete agent.session.header.agentPreset
+  ctx.get('agentPresets').inspectCompositions = () => []
+  ctx.get('agentPresets').compositionInventory = async () => []
+  ctx.emit('agent/created', { agent })
+  assert.equal((await host.inspectRoutes('one')).selectedPresetId, null)
+  const input = { sessionId: 'one', scope: 'session', expectedPresetId: null, expectedRevision: 0 }
+  await host.savePolicy({ ...input, policy: { enabled: false, routes: {} } })
+  agent.session.append('agent-preset/selected', { agentPreset: 'other' })
+  await assert.rejects(host.resetPolicy({ ...input, expectedRevision: 1 }), { code: 'revision-conflict', status: 409 })
+})
+
+test('host notifications classify trace traffic separately from routing configuration', async t => {
+  const { ctx, host, agents, save } = await fixture(t)
+  const events = []
+  host.subscribe('one', event => events.push(event.reason))
+  const dispose = host.registerParticipant({ id: 'writer', nodes: [{ id: 'render', label: 'Writer', kind: 'model', control: 'route' }] })
+  host.recordTrace({ sessionId: 'one', nodeId: 'writer.render', status: 'completed' })
+  agents.get('one').session.append('turn/start', { turn: 1 })
+  ctx.emit('agent/status', { agent: agents.get('one') })
+  await save({}, false)
+  dispose()
+  assert.deepEqual(events, ['configuration', 'trace', 'trace', 'trace', 'configuration', 'configuration'])
 })

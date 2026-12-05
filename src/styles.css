@@ -45,6 +45,17 @@
 .dsh-loop-workspace .loop-composition-row>span{font-size:var(--loop-secondary-size);color:var(--loop-muted);flex-shrink:0;max-width:45%}
 .dsh-loop-workspace .loop-note{padding:12px 0;color:var(--loop-muted);font-size:var(--loop-secondary-size);line-height:1.8}
 .dsh-loop-workspace .loop-main{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:20px}
+.dsh-loop-workspace .loop-stages{min-width:0;scroll-margin-top:16px}
+.dsh-loop-workspace .loop-stage-intro{margin-top:9px;color:var(--loop-muted);font-size:var(--loop-secondary-size);line-height:1.8}
+.dsh-loop-workspace .loop-stage-list{display:grid;gap:10px;margin-top:16px}
+.dsh-loop-workspace .loop-stage{display:grid;gap:8px;min-width:0;width:100%;padding:14px;text-align:left;border:1px solid var(--loop-line);border-radius:10px;background:var(--loop-card)}
+.dsh-loop-workspace .loop-stage[aria-pressed=true]{border-color:var(--loop-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--loop-accent) 10%,transparent);background:color-mix(in srgb,var(--loop-accent) 4%,var(--loop-card))}
+.dsh-loop-workspace .loop-stage-heading{display:flex;justify-content:space-between;align-items:start;gap:10px}
+.dsh-loop-workspace .loop-stage-source{flex-shrink:0;border:1px solid var(--loop-line);border-radius:4px;padding:1px 6px;color:var(--loop-muted);font-size:var(--loop-secondary-size)}
+.dsh-loop-workspace .loop-stage-route{font-family:var(--ds-font-family-code,ui-monospace,monospace);overflow-wrap:anywhere}
+.dsh-loop-workspace .loop-stage-meta,.dsh-loop-workspace .loop-stage-draft{font-size:var(--loop-secondary-size);color:var(--loop-muted);overflow-wrap:anywhere}
+.dsh-loop-workspace .loop-stage-draft{color:var(--loop-accent)}
+.dsh-loop-workspace .loop-inherit-stage{margin-top:10px;padding:6px 9px;border-radius:6px;font-size:var(--loop-secondary-size)}
 .dsh-loop-workspace .loop-section-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .dsh-loop-workspace .loop-section-heading h2{font-size:var(--loop-secondary-size);font-weight:600}
 .dsh-loop-workspace .loop-section-heading>span{font-size:var(--loop-secondary-size);color:var(--loop-muted)}

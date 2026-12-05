@@ -103,6 +103,7 @@ async function openEditor(client) {
   const view = render(<LoopWorkspace sessionId="session" client={client} />)
   await screen.findByRole('button', { name: '首个模型请求' })
   const flow = screen.getByRole('tab', { name: '执行流程' })
+  fireEvent.click(flow)
   flow.focus()
   fireEvent.keyDown(flow, { key: 'ArrowRight' })
   const structure = screen.getByRole('tab', { name: '预设结构' })

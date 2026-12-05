@@ -115,7 +115,9 @@ it('displays the bound live publication and keeps independent participant contro
   }
   const client = { inspect: vi.fn(async () => detail), subscribe: vi.fn(() => () => {}) }
   render(<LoopWorkspace sessionId="fixture" client={client} />)
-  expect(await screen.findByText('当前会话 · 编排 v3')).toBeVisible()
+  await screen.findByRole('button', { name: '复核结果' })
+  fireEvent.click(screen.getByRole('tab', { name: '执行流程' }))
+  expect(screen.getByText('当前会话 · 编排 v3')).toBeVisible()
   expect(screen.getByText('最新发布 v4')).toBeVisible()
   const inspector = within(screen.getByRole('complementary', { name: '节点详情' }))
   expect(inspector.getByLabelText('当前配置')).toHaveTextContent('fixture / precise')

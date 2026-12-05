@@ -11,6 +11,7 @@ import { createPlanRuntime } from './plan-runtime.mjs'
 export const name = 'loop-studio'
 export const inject = ['connection', 'typertGateway', 'agents', 'llm']
 const TRACE_LIMIT = 256
+const MODEL_CATALOG_TTL = 5_000
 const planNodeId = id => `host.execution.${id}`
 const planEdgeLabel = { tools: '有工具调用', 'no-tools': '无工具调用', next: '工具完成' }
 /** Custom drivers retain observation; the rc.1 driver exposes the Model API. */
@@ -29,13 +30,16 @@ export async function createLoopHost(ctx, options = {}) {
   const participants = new Map()
   const traces = new Map()
   const sessions = new Map()
+  const selectionVersions = new Map()
   const subscribers = new Map()
   const reads = new Set()
   const disposers = []
+  const catalogLifetime = new AbortController()
+  let catalogGeneration = 0, catalogCache, catalogRead, defaultPresetId = null
 
   function active() { if (stopped) throw new LoopError('unavailable', 'Loop Studio has been unloaded.', 503) }
-  function changed(sessionId) {
-    for (const listener of subscribers.get(sessionId) ?? []) listener({ type: 'changed', sessionId })
+  function changed(sessionId, reason = 'configuration') {
+    for (const listener of subscribers.get(sessionId) ?? []) listener({ type: 'changed', sessionId, reason })
   }
   function changedAll() { for (const sessionId of subscribers.keys()) changed(sessionId) }
   function graphFor(presetId, supported, publication) {
@@ -136,6 +140,7 @@ export async function createLoopHost(ctx, options = {}) {
     sessions.set(agent.id, { presetId: record.presetId })
     for (const event of agent.session.snapshotEvents?.() ?? []) observe(agent.id, event, record.presetId)
     configureExecution(record)
+    changed(agent.id)
     if (!supported) return
     record.disposers.push(agent.ctx.on('agent/assistant-stream', ({ frame }) => {
       if (stopped || frame.type === 'chunk') return
@@ -147,7 +152,7 @@ export async function createLoopHost(ctx, options = {}) {
           status: frame.outcome.kind === 'abandoned' ? 'abandoned' : frame.outcome.eventType === 'assistant/message' ? 'completed' : 'settled',
           ...(frame.outcome.seq === undefined ? {} : { seq: frame.outcome.seq }),
         })
-        changed(agent.id)
+        changed(agent.id, 'trace')
         return
       }
       const config = agent.session.requestHeader?.()?.config
@@ -157,7 +162,7 @@ export async function createLoopHost(ctx, options = {}) {
         timestamp: Date.now(), turn: frame.turn, step: frame.step, status: 'running',
         ...(config?.provider ? { provider: config.provider, model: config.model } : {}),
       })
-      changed(agent.id)
+      changed(agent.id, 'trace')
     }))
   }
 
@@ -169,11 +174,21 @@ export async function createLoopHost(ctx, options = {}) {
     attached.delete(agent.id)
     changed(agent.id)
   }))
-  disposers.push(ctx.on('agent/status', ({ agent }) => changed(agent.id)))
+  disposers.push(ctx.on('agent/status', ({ agent }) => changed(agent.id, 'trace')))
+  disposers.push(ctx.on('llm/adapters-updated', () => {
+    catalogGeneration += 1
+    catalogCache = undefined
+    catalogRead = undefined
+    changedAll()
+  }))
   disposers.push(ctx.on('session/event', (session, event) => {
     const record = attached.get(session.id)
     if (record && record.agent.session !== session) return
     const selection = event.type === 'agent-preset/selected'
+    if (selection) {
+      sessions.set(session.id, { presetId: event.data.agentPreset })
+      selectionVersions.set(session.id, (selectionVersions.get(session.id) ?? 0) + 1)
+    }
     if (selection && record) {
       record.presetId = event.data.agentPreset
       // Native Session observers are synchronous. Model writes belong after
@@ -186,30 +201,34 @@ export async function createLoopHost(ctx, options = {}) {
       })
     }
     const trace = observe(session.id, event, record?.presetId ?? sessions.get(session.id)?.presetId, true)
-    if (selection || trace) changed(session.id)
+    if (selection && !record) changed(session.id)
+    else if (!selection && trace) changed(session.id, 'trace')
   }))
   for (const agent of ctx.agents.list()) attach(agent)
 
-  async function readSession(sessionId, signal) {
+  async function readSession(sessionId, signal, seedTrace = false) {
     active()
     if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256) throw new LoopError('bad-request', 'A sessionId is required.')
     const lifetime = new AbortController()
     reads.add(lifetime)
     const combined = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal
     let iterator
+    const selectionVersion = selectionVersions.get(sessionId)
     try {
       combined.throwIfAborted()
       const stream = await ctx.typertGateway.stream({ namespace: 'session', method: 'follow',
-        args: { request: { address: { kind: 'session', sessionId }, maxMessages: 100 } },
+        args: { request: { address: { kind: 'session', sessionId }, maxMessages: seedTrace ? 100 : 1 } },
         peer: ctx.connection.browserPeer, signal: combined })
       iterator = stream[Symbol.asyncIterator]()
       const first = await iterator.next()
       combined.throwIfAborted()
       if (first.done || first.value.type !== 'snapshot' || first.value.header?.id !== sessionId) throw new LoopError('not-found', 'Session is unavailable.', 404)
       const snapshot = first.value
-      const presetId = attached.get(sessionId)?.presetId ?? snapshot.projections?.values?.agentPreset ?? snapshot.header.agentPreset
+      const latest = sessions.get(sessionId)
+      const presetId = attached.has(sessionId) ? attached.get(sessionId).presetId
+        : selectionVersions.get(sessionId) !== selectionVersion ? latest?.presetId : snapshot.projections?.values?.agentPreset ?? snapshot.header.agentPreset
       sessions.set(sessionId, { presetId })
-      for (const record of snapshot.records) if (record.type === 'event') observe(sessionId, record.event, presetId)
+      if (seedTrace) for (const record of snapshot.records) if (record.type === 'event') observe(sessionId, record.event, presetId)
       return { presetId }
     } finally {
       lifetime.abort()
@@ -221,10 +240,14 @@ export async function createLoopHost(ctx, options = {}) {
   async function inventory(diagnostics) {
     const registry = ctx.get('agentPresets')
     if (!registry?.compositionInventory) { diagnostics.push('The host does not expose a preset composition registry.'); return [] }
-    try { return await registry.compositionInventory() }
+    try {
+      const compositions = await registry.compositionInventory()
+      defaultPresetId = compositions.find(preset => preset.isDefault)?.id ?? null
+      return compositions
+    }
     catch { diagnostics.push('Preset composition is temporarily unavailable.'); return [] }
   }
-  async function modelCatalog(diagnostics, signal) {
+  async function loadModelCatalog(diagnostics, signal) {
     const models = []
     for (const provider of ctx.llm.listProviders()) {
       try {
@@ -243,6 +266,41 @@ export async function createLoopHost(ctx, options = {}) {
     }
     signal?.throwIfAborted()
     return models
+  }
+
+  async function modelCatalog(diagnostics, signal) {
+    const generation = catalogGeneration
+    if (!catalogCache || catalogCache.expires <= Date.now()) {
+      if (!catalogRead) {
+        const pending = (async () => {
+          const issues = []
+          const models = await loadModelCatalog(issues, catalogLifetime.signal)
+          const value = freeze({ models, diagnostics: issues, expires: Date.now() + MODEL_CATALOG_TTL })
+          if (!stopped && generation === catalogGeneration) catalogCache = value
+          return value
+        })()
+        catalogRead = pending
+        // Rejected or invalidated reads must not clear a newer in-flight catalog.
+        void pending.finally(() => { if (catalogRead === pending) catalogRead = undefined }).catch(() => {})
+      }
+    }
+    const value = catalogCache?.expires > Date.now() ? catalogCache : await catalogRead
+    signal?.throwIfAborted()
+    diagnostics.push(...value.diagnostics)
+    return value.models
+  }
+
+  function selectedPresetIdFor(sessionId) {
+    const presetId = attached.has(sessionId) ? attached.get(sessionId).presetId : sessions.get(sessionId)?.presetId
+    return presetId ?? defaultPresetId
+  }
+  function traceFor(sessionId) {
+    return [...stateFor(sessionId).records.values()].sort((a, b) => a.timestamp - b.timestamp || (a.seq ?? 0) - (b.seq ?? 0))
+  }
+  function guardPreset(input) {
+    if (Object.hasOwn(input, 'expectedPresetId') && input.expectedPresetId !== selectedPresetIdFor(input.sessionId)) {
+      throw new LoopError('revision-conflict', 'The selected preset changed. Reload before saving.', 409)
+    }
   }
 
   const service = {
@@ -272,11 +330,10 @@ export async function createLoopHost(ctx, options = {}) {
     },
     async inspect(sessionId, signal) {
       const diagnostics = []
-      const session = await readSession(sessionId, signal)
+      await readSession(sessionId, signal, true)
       const [compositions, models] = await Promise.all([inventory(diagnostics), modelCatalog(diagnostics, signal)])
       active()
-      const selectedPresetId = session.presetId ?? compositions.find(preset => preset.isDefault)?.id ?? null
-      sessions.set(sessionId, { presetId: selectedPresetId })
+      const selectedPresetId = selectedPresetIdFor(sessionId)
       const selected = compositions.find(preset => preset.id === selectedPresetId)
       const record = attached.get(sessionId)
       const supported = record?.supported === true
@@ -299,14 +356,37 @@ export async function createLoopHost(ctx, options = {}) {
         ...(publication ? { executionPublication: { ...publication.publication, mode: 'graph',
           ...(latestVersion === undefined ? {} : { latestVersion }),
         } } : {}),
-        trace: [...stateFor(sessionId).records.values()].sort((a, b) => a.timestamp - b.timestamp || (a.seq ?? 0) - (b.seq ?? 0)),
+        trace: traceFor(sessionId),
         running: attached.get(sessionId)?.agent.status === 'running', routingCapability: supported ? 'supported' : 'unknown-driver', diagnostics,
       }
+    },
+    async inspectRoutes(sessionId, signal) {
+      await readSession(sessionId, signal)
+      const diagnostics = []
+      const [compositions, models] = await Promise.all([inventory(diagnostics), modelCatalog(diagnostics, signal)])
+      active()
+      const selectedPresetId = selectedPresetIdFor(sessionId)
+      const selected = compositions.find(preset => preset.id === selectedPresetId)
+      const record = attached.get(sessionId)
+      const supported = record?.supported === true
+      const { revision, policies } = store.read({ sessionId, presetId: selectedPresetId })
+      return { schemaVersion: 1, revision, selectedPresetId,
+        ...(selected?.name ? { presetName: selected.name } : {}),
+        stages: graphFor(selectedPresetId, supported, record?.publication).nodes.filter(node => node.kind === 'model'),
+        policies, effectivePolicy: resolvePolicy(policies.preset, policies.session), models,
+        routingCapability: supported ? 'supported' : 'unknown-driver',
+      }
+    },
+    async observe(sessionId, signal) {
+      await readSession(sessionId, signal)
+      active()
+      return { trace: traceFor(sessionId), running: attached.get(sessionId)?.agent.status === 'running' }
     },
     authorize: readSession,
     async savePolicy(input, signal) {
       active()
       const session = await readSession(input.sessionId, signal)
+      guardPreset(input)
       const presetId = input.presetId ?? session.presetId
       if (input.scope === 'preset' && !(await inventory([])).some(preset => preset.id === presetId)) throw new LoopError('bad-request', 'Unknown preset policy scope.')
       const policy = validatePolicy(input.policy)
@@ -318,6 +398,7 @@ export async function createLoopHost(ctx, options = {}) {
         if (!graph.nodes.some(node => node.id === nodeId && node.control === 'route')) throw new LoopError('unsupported-node', 'The selected node cannot be routed by this adapter.')
       }
       signal?.throwIfAborted()
+      guardPreset(input)
       const result = await store.savePolicy({ ...input, presetId, policy })
       for (const record of attached.values()) {
         if (!record.publication && (input.scope === 'preset' ? record.presetId === presetId : record.agent.id === input.sessionId)) record.router?.refresh()
@@ -328,6 +409,7 @@ export async function createLoopHost(ctx, options = {}) {
     },
     async resetPolicy(input, signal) {
       const session = await readSession(input.sessionId, signal)
+      guardPreset(input)
       const presetId = input.presetId ?? session.presetId
       const result = await store.resetPolicy({ ...input, presetId })
       for (const record of attached.values()) {
@@ -378,12 +460,15 @@ export async function createLoopHost(ctx, options = {}) {
       const tokens = tokenMetadata(input.tokens)
       if (tokens) trace.tokens = tokens
       retain(input.sessionId, trace)
-      changed(input.sessionId)
+      changed(input.sessionId, 'trace')
       return trace.id
     },
     async close() {
       if (stopped) return
       stopped = true
+      catalogLifetime.abort()
+      catalogCache = undefined
+      catalogRead = undefined
       for (const lifetime of reads) lifetime.abort()
       for (const dispose of disposers.splice(0)) dispose()
       const records = [...attached.values()]
@@ -398,6 +483,7 @@ export async function createLoopHost(ctx, options = {}) {
       try { await structures?.close?.() } catch (error) { failures.push(error) }
       attached.clear()
       sessions.clear()
+      selectionVersions.clear()
       traces.clear()
       if (failures.length) throw new AggregateError(failures, 'Loop Studio route cleanup failed.')
     },

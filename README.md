@@ -8,13 +8,13 @@ Native DSH plugin for inspecting Agent loops, editing preset copies, and wiring 
 
 ## 安装
 
-0.2.0 的目标宿主为 **DSH 0.2.2-rc.1**。安装包包含宿主和客户端入口，由 DSH 自带的运行环境加载。
+0.2.1 的目标宿主为 **DSH 0.2.2-rc.1**。安装包包含宿主和客户端入口，由 DSH 自带的运行环境加载。
 
-1. 下载 `dsh-loop-studio-0.2.0.tgz`。可用 `Get-FileHash ./dsh-loop-studio-0.2.0.tgz -Algorithm SHA256` 与发布页的 `SHA256SUMS.txt` 核对。 [Releases](https://github.com/LiweiDonVee/dsh-loop-studio/releases)
+1. 下载 `dsh-loop-studio-0.2.1.tgz`。可用 `Get-FileHash ./dsh-loop-studio-0.2.1.tgz -Algorithm SHA256` 与发布页的 `SHA256SUMS.txt` 核对。 [Releases](https://github.com/LiweiDonVee/dsh-loop-studio/releases)
 2. 完全退出 DSH，在安装包所在目录执行以下命令。Web 模式使用 `--profile web`。
 
    ```powershell
-   dsh plugin --profile desktop add ./dsh-loop-studio-0.2.0.tgz
+   dsh plugin --profile desktop add ./dsh-loop-studio-0.2.1.tgz
    ```
 
 3. 启动 DSH，从会话顶部、空白会话输入区上方的 **Loop** 或右侧新增页签打开。搭配支持入口整合的 RP Studio 时，从 **RP ▾ → 流程与模型** 打开。
@@ -23,7 +23,7 @@ Windows 的默认安装带有官方 CLI 启动器。`dsh` 未加入 PATH 时，�
 
 ```powershell
 $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runtime/cli/bin/dsh.cmd'
-& $dshCli plugin --profile desktop add ./dsh-loop-studio-0.2.0.tgz
+& $dshCli plugin --profile desktop add ./dsh-loop-studio-0.2.1.tgz
 ```
 
 升级同样通过 `plugin add` 安装新版本，随后启动 DSH。
@@ -39,9 +39,11 @@ $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runti
 
 ## 为宿主流程选择模型
 
-按宿主顺序执行的会话可以在 **执行流程** 中分别配置 **首个模型请求** 和 **后续模型请求**。在对应节点启用模型接管，选择 DSH 已配置的提供方与模型，将配置保存到 **当前会话** 或 **此预设的默认配置**。下一次请求装配使用已保存的配置，实际提供方与模型会出现在执行记录中。
+按宿主顺序执行的会话可以在 **阶段模型** 中分别配置 **首个模型请求** 和 **后续模型请求**。选择阶段后启用对应范围的模型路由，选择 DSH 已配置的提供方与模型，将配置保存到 **当前会话** 或 **此预设的默认配置**。下一次请求装配使用已保存的配置，实际提供方与模型会出现在执行记录中。
 
 主动接入的插件可声明自己的独立模型阶段。例如 RP 最后一步可分别配置 ST 迁移、热组装和最终正文所用的模型。RP Studio 提供菜单入口整合。这两款插件均为可选安装。 [RP 最后一步](https://github.com/LiweiDonVee/dsh-rp-last-step) · [RP Studio](https://github.com/LiweiDonVee/dsh-rp-studio)
+
+桌面和 DSH Go RP 1.0.0-rp.4 可编辑同一主机上的模型策略。手机从 **故事菜单 → 阶段模型** 打开。会话覆盖仅影响当前故事，预设默认适用于使用该预设的会话。两端保存冲突时会保留草稿并提示核对主机配置。
 
 ## 数据与恢复
 
@@ -61,6 +63,6 @@ pnpm check
 pnpm package
 ```
 
-产物为 `artifacts/dsh-loop-studio-0.2.0.tgz` 和 `artifacts/SHA256SUMS.txt`。原生安装、编排和冷重启的复现命令见 [开发文档](docs/development.md)。
+产物为 `artifacts/dsh-loop-studio-0.2.1.tgz` 和 `artifacts/SHA256SUMS.txt`。原生安装、编排和冷重启的复现命令见 [开发文档](docs/development.md)。
 
 项目使用 MIT 许可证。本仓库维护 Loop Studio 的独立版本。最初实现源自 [RP Studio 的集成版本](https://github.com/LiweiDonVee/dsh-rp-studio/commit/f0c7cbba469b28b730b8b895ed2250c1d235fc77)。

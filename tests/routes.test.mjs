@@ -8,6 +8,8 @@ function fixture() {
   const calls = []
   const service = {
     async inspect(sessionId, signal) { calls.push({ action: 'inspect', sessionId, signal }); return { revision: 4, selectedPresetId: 'standard', graph: { nodes: [] } } },
+    async inspectRoutes(sessionId, signal) { calls.push({ action: 'inspectRoutes', sessionId, signal }); return { schemaVersion: 1, stages: [] } },
+    async observe(sessionId, signal) { calls.push({ action: 'observe', sessionId, signal }); return { trace: [], running: false } },
     async savePolicy(input, signal) { calls.push({ action: 'savePolicy', input, signal }); return { revision: 5 } },
     async resetPolicy(input, signal) { calls.push({ action: 'resetPolicy', input, signal }); return { revision: 6 } },
     async authorize(sessionId, signal) { calls.push({ action: 'authorize', sessionId, signal }) },
@@ -27,6 +29,28 @@ test('request dispatcher forwards the existing inspect and policy DTOs', async (
   assert.deepEqual(calls[1].input, { sessionId: 'one', scope: 'preset', presetId: 'standard', expectedRevision: 4, policy })
   assert.deepEqual(await (await routes.request(post({ action: 'resetPolicy', sessionId: 'one', scope: 'session', expectedRevision: 5 }))).json(), { revision: 6 })
   routes.close()
+})
+
+test('lightweight read actions dispatch only exact session DTOs and forward cancellation', async () => {
+  const { routes, calls, post } = fixture()
+  assert.deepEqual(await (await routes.request(post({ action: 'inspectRoutes', sessionId: 'one' }))).json(), { schemaVersion: 1, stages: [] })
+  assert.deepEqual(await (await routes.request(post({ action: 'observe', sessionId: 'one' }))).json(), { trace: [], running: false })
+  assert.deepEqual(calls.map(call => [call.action, call.sessionId]), [['inspectRoutes', 'one'], ['observe', 'one']])
+  assert.ok(calls.every(call => call.signal instanceof AbortSignal))
+  assert.equal((await routes.request(post({ action: 'inspectRoutes', sessionId: 'one', history: true }))).status, 400)
+  assert.equal((await routes.request(post({ action: 'observe', sessionId: 'one', maxMessages: 1000 }))).status, 400)
+  assert.equal(calls.length, 2)
+})
+
+test('optional preset guards accept a selected ID or null and reject malformed identities', async () => {
+  const { routes, calls, post } = fixture()
+  const input = { action: 'resetPolicy', sessionId: 'one', scope: 'session', expectedRevision: 4 }
+  for (const expectedPresetId of ['standard', null]) {
+    assert.equal((await routes.request(post({ ...input, expectedPresetId }))).status, 200)
+    assert.equal(calls.at(-1).input.expectedPresetId, expectedPresetId)
+  }
+  for (const expectedPresetId of ['', 7, {}, []]) assert.equal((await routes.request(post({ ...input, expectedPresetId }))).status, 400)
+  assert.equal(calls.length, 2)
 })
 
 test('structure routes forward exact DTOs and exclude client-supplied native resolution and selection', async () => {
@@ -93,10 +117,36 @@ test('SSE authorizes through owner session read and removes subscription on requ
   emit({ type: 'changed', sessionId: 'one', prompt: 'secret' })
   const frame = new TextDecoder().decode((await reader.read()).value)
   assert.match(frame, /event: changed/u)
+  assert.match(frame, /"reason":"configuration"/u)
   assert.equal(frame.includes('secret'), false)
   abort.abort()
   assert.equal(listeners.size, 0)
   assert.equal((await reader.read()).done, true)
+})
+
+test('the routes SSE view filters trace events on the server and keeps the connected frame unchanged', async () => {
+  const { routes, calls, emit, listeners } = fixture()
+  const response = await routes.events(new Request('http://host/api/loop-studio/events?sessionId=one&view=routes'))
+  const reader = response.body.getReader(), decode = bytes => new TextDecoder().decode(bytes)
+  assert.equal(decode((await reader.read()).value), 'event: connected\ndata: {"type":"connected","sessionId":"one"}\n\n')
+  assert.equal(calls[0].action, 'authorize')
+  emit({ type: 'changed', sessionId: 'one', reason: 'trace' })
+  emit({ type: 'changed', sessionId: 'one', reason: 'configuration', secret: 'PRIVATE_CONFIGURATION' })
+  const frame = decode((await reader.read()).value)
+  assert.equal(frame, 'event: changed\ndata: {"type":"changed","sessionId":"one","reason":"configuration"}\n\n')
+  await reader.cancel()
+  assert.equal(listeners.size, 0)
+  assert.equal((await routes.events(new Request('http://host/api/loop-studio/events?sessionId=one&view=unknown'))).status, 400)
+})
+
+test('the full SSE view forwards bounded trace reasons', async () => {
+  const { routes, emit } = fixture()
+  const response = await routes.events(new Request('http://host/api/loop-studio/events?sessionId=one'))
+  const reader = response.body.getReader()
+  await reader.read()
+  emit({ type: 'changed', sessionId: 'one', reason: 'trace', text: 'PRIVATE_BODY' })
+  assert.equal(new TextDecoder().decode((await reader.read()).value), 'event: changed\ndata: {"type":"changed","sessionId":"one","reason":"trace"}\n\n')
+  await reader.cancel()
 })
 
 test('SSE body cancellation and plugin close release all subscriptions', async () => {

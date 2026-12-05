@@ -22,6 +22,10 @@
   border-bottom: 1px solid var(--loop-line);
 }
 
+.dsh-loop-workspace .loop-mode-tabs {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .dsh-loop-workspace .loop-mode-tabs > button,
 .loop-preset-editor .preset-tabs > button {
   min-width: 0;
